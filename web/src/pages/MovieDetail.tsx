@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
+import LoadFailed from '../components/LoadFailed'
 import AddDialog from '../components/AddDialog'
 import Icon from '../components/Icon'
 import InfoTip from '../components/InfoTip'
@@ -25,11 +26,14 @@ import { CastCard, PeopleLinks, titleLinks } from '../components/TitlePreview'
 import { crewWith } from '../people'
 import WatchLinks from '../components/WatchLinks'
 import FolderLine from '../components/FolderLine'
+import { originText } from '../origin'
+import { useOwned } from '../useOwned'
 import LocateDialog from '../components/LocateDialog'
 import TitleEvents from '../components/TitleEvents'
 import SearchStatus from '../components/SearchStatus'
 import { describeState } from '../components/state'
 import { useToast } from '../components/Toast'
+import ReleaseGroupEdit from '../components/ReleaseGroupEdit'
 import { useTorrentsSwitch } from '../useTorrentsSwitch'
 import { useAuth } from '../AuthContext'
 import { useModules } from '../ModulesContext'
@@ -84,7 +88,7 @@ function MoviePage() {
   useEffect(() => {
     if (hasResults) releasesRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   }, [hasResults])
-  const [answered, setAnswered] = useState<{ sources: number; unanswered: Unanswered[]; warnings?: string[]; searched?: Searched[]; ignoredSamples?: string[] }>({ sources: 0, unanswered: [] })
+  const [answered, setAnswered] = useState<{ sources: number; unanswered: Unanswered[]; warnings?: string[]; searched?: Searched[]; ignoredSamples?: string[]; filtered?: { reason: string; count: number }[] }>({ sources: 0, unanswered: [] })
   const [searching, setSearching] = useState(false)
   const [searchingNow, setSearchingNow] = useState(false)
   const [grabbing, setGrabbing] = useState<string | null>(null)
@@ -123,6 +127,24 @@ function MoviePage() {
     }
   }
 
+  // Let the movie go of its file without deleting it, so the file can be linked to another movie.
+  async function unlinkFile() {
+    if (!movie?.libraryId) return
+    const answer = await confirm({
+      title: t('Unlink the file of {name}?', { name: movie.title }),
+      body: <p>{t('The file stays where it is on your disk. This movie shows as missing again, and the file can be linked to a different movie. If it is monitored, Mediarium will look for a new release.')}</p>,
+      confirmLabel: t('Unlink'),
+    })
+    if (!answer) return
+    try {
+      await api.unlinkMovieFile(movie.libraryId)
+      toast.success(t('Unlinked. The file is still on your disk.'))
+      reload()
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : String(e))
+    }
+  }
+
   // A file far shorter than the movie should be: delete it and look for another release.
   async function redoShortFile() {
     if (!movie?.libraryId) return
@@ -153,6 +175,8 @@ function MoviePage() {
     api.tmdbSimilarMovies(id).then(setSimilar).catch(() => undefined)
   }
   useEffect(reload, [id])
+  // What the library card says about this movie, with the download queue: Downloading 43%, Pending, Paused, Failed.
+  const owned = useOwned()
   // Only a title in the library changes by itself (a download starts, finishes); the details of one that isn't don't need re-reading.
   useLive(() => api.tmdbMovieDetail(id).then((m) => m.tmdbId === id && setMovie(m)).catch(() => undefined), 5000, !!movie?.libraryId)
 
@@ -228,7 +252,7 @@ function MoviePage() {
     if (q === undefined) setResults(null)
     try {
       const a = await api.movieSearch(libraryId, q)
-      setAnswered({ sources: a.sources, unanswered: a.unanswered, warnings: a.warnings, searched: a.searched, ignoredSamples: a.ignoredSamples })
+      setAnswered({ sources: a.sources, unanswered: a.unanswered, warnings: a.warnings, searched: a.searched, ignoredSamples: a.ignoredSamples, filtered: a.filtered })
       setResults(a.results)
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e))
@@ -306,14 +330,14 @@ function MoviePage() {
     }
   }
 
-  if (error && !movie) return <p className="error-text">{error}</p>
+  if (error && !movie) return <LoadFailed message={error} />
   if (!movie) return <div className="skeleton" style={{ height: 380, borderRadius: 22 }} />
 
   const inLibrary = !!movie.libraryId
   const directors = crewWith(movie.crew, 'Director')
   const writers = crewWith(movie.crew, 'Writer')
   const stateKey = !inLibrary ? null : movie.status === 'downloaded' ? 'downloaded' : movie.status === 'downloading' ? 'downloading' : monitored === false ? 'added' : 'searching'
-  const state = stateKey ? describeState(stateKey) : null
+  const state = stateKey ? (owned.movies.get(movie.tmdbId)?.state ?? describeState(stateKey)) : null
 
   return (
     <div>
@@ -324,11 +348,14 @@ function MoviePage() {
           facts: [
             ...(directors.length ? [{ label: directors.length > 1 ? t('Directors') : t('Director'), value: <PeopleLinks people={directors} /> }] : []),
             ...(writers.length ? [{ label: writers.length > 1 ? t('Writers') : t('Writer'), value: <PeopleLinks people={writers} /> }] : []),
+            ...(movie?.studios?.length ? [{ label: movie.studios.length > 1 ? t('Studios') : t('Studio'), value: movie.studios.slice(0, 3).join(', ') }] : []),
             ...releaseFacts(movie.releaseDates, movie.releaseDate),
             ...(movie.releaseStatus ? [{ label: t('Status'), value: movie.releaseStatus }] : []),
             ...(inLibrary && movie.filePath && diskBytes > 0 ? [{ label: t('Size on disk'), value: formatBytes(diskBytes) }] : []),
           ],
           links: titleLinks('movie', movie.tmdbId, movie.imdbId, movie.homepage),
+          tmdbId: movie.tmdbId,
+          imdbId: movie.imdbId,
         }}
         status={
           state && (
@@ -341,8 +368,9 @@ function MoviePage() {
         actions={
           inLibrary ? (
             <>
+              {movie.status === 'downloaded' && <WatchLinks tmdbId={movie.tmdbId} kind="movie" />}
               {can(me, 'manage') && (
-                <button className="primary btn-with-icon" onClick={searchNow} disabled={searchingNow || movie.status === 'downloading'}>
+                <button className={movie.status === 'downloaded' ? 'btn-with-icon' : 'primary btn-with-icon'} onClick={searchNow} disabled={searchingNow || movie.status === 'downloading'}>
                   <Icon name="search" size={16} /> {searchingNow ? t('Searching…') : movie.status === 'downloaded' ? t('Look for a better copy') : t('Find and download now')}
                 </button>
               )}
@@ -369,10 +397,14 @@ function MoviePage() {
                 </button>
               )}
               {can(me, 'releases') && <InfoTip text={t('Lists every release your indexers found for this movie, so you can pick one yourself instead of letting Mediarium choose.')} />}
-              {movie.status === 'downloaded' && <WatchLinks tmdbId={movie.tmdbId} kind="movie" />}
               {admin && ((movie.status === 'downloaded' && movie.filePath) || movie.status === 'missing') && (
                 <button className="btn-with-icon" onClick={() => void rescan()} disabled={rescanning} title={movie.filePath ? t('Looks at the file on your disk again: if it was deleted by hand the movie is wanted again, and a renamed file is found.') : t("Looks in the movie's folder for a video file you put there by hand and adds it to the movie.")}>
                   <Icon name="folder" size={16} /> {rescanning ? t('Checking…') : t('Rescan files')}
+                </button>
+              )}
+              {admin && movie.status === 'downloaded' && movie.filePath && (
+                <button className="btn-with-icon" onClick={() => void unlinkFile()} title={t('Detach this movie from its file and keep the file on your disk')}>
+                  <Icon name="folder" size={16} /> {t('Unlink file')}
                 </button>
               )}
               {admin && movie.status === 'downloaded' && movie.filePath && (
@@ -404,6 +436,16 @@ function MoviePage() {
           </div>
         )}
         {inLibrary && movie.status === 'downloaded' && <FileChips info={movie.fileInfo} />}
+        {inLibrary && movie.status === 'downloaded' && movie.filePath && movie.libraryId && can(me, 'manage') && (
+          <ReleaseGroupEdit
+            group={movie.releaseGroup ?? ''}
+            save={async (g) => {
+              const r = await api.setMovieReleaseGroup(movie.libraryId!, g)
+              toast.success(r.renamed ? t('Saved. The file was renamed.') : t('Saved.'))
+              reload()
+            }}
+          />
+        )}
         {inLibrary && movie.status === 'downloaded' && <ShortFile note={movie.shortFile} onRedo={admin ? () => void redoShortFile() : undefined} />}
         {inLibrary && admin && movie.folderPath && (
           <FolderLine path={movie.folderPath} kind="movie">
@@ -414,6 +456,7 @@ function MoviePage() {
             )}
           </FolderLine>
         )}
+        {inLibrary && admin && originText(movie.origin) && <p className="added-by">{originText(movie.origin)}</p>}
         {locating && movie.libraryId && <LocateDialog kind="movie" id={movie.libraryId} start={movie.folderPath} onClose={() => setLocating(false)} onDone={reload} />}
         {inLibrary && movie.libraryId && <WatchedLine kind="movie" id={movie.libraryId} />}
       </TitleHero>
@@ -435,7 +478,7 @@ function MoviePage() {
         <section ref={releasesRef} className="card" style={{ marginBottom: 24, scrollMarginTop: 80 }}>
           <h2>{t('Releases')}</h2>
           <CustomSearch busy={searching} onSearch={(q) => chooseRelease(q)} />
-          <ReleaseNotice sources={answered.sources} unanswered={answered.unanswered} warnings={answered.warnings} searched={answered.searched} ignoredSamples={answered.ignoredSamples} results={results.length} />
+          <ReleaseNotice sources={answered.sources} unanswered={answered.unanswered} warnings={answered.warnings} searched={answered.searched} ignoredSamples={answered.ignoredSamples} filtered={answered.filtered} results={results.length} />
           {results.length === 0 && (
             <button className="btn-sm" onClick={() => setResults(null)}>
               {t('Close')}
@@ -491,7 +534,7 @@ function MoviePage() {
           </div>
           <div className="poster-grid">
             {similar.map((m) => (
-              <PosterCard key={m.tmdbId} to={`/title/${m.tmdbId}`} poster={m.posterUrl} title={m.title} meta={m.year || undefined} genres={m.genres} rating={m.rating} kind="movie" />
+              <PosterCard key={m.tmdbId} to={`/title/${m.tmdbId}`} poster={m.posterUrl} title={m.title} meta={m.year || undefined} genres={m.genres} rating={m.rating} scores={m.scores} kind="movie" />
             ))}
           </div>
         </section>

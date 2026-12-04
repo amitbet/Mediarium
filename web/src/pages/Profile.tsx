@@ -1,6 +1,6 @@
 import { createPortal } from 'react-dom'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Navigate, useLocation } from 'react-router-dom'
+import { Link, Navigate, useLocation } from 'react-router-dom'
 import { api, DEFAULT_PERMISSIONS, displayName, isAdmin, type Account, type AccountChanges, type APIKey, type Permissions, type Role } from '../api'
 import PermissionsChoice from '../components/PermissionsChoice'
 import ProxySignIn from '../components/ProxySignIn'
@@ -383,6 +383,9 @@ function AccountCard({ a, self, onEdit, onRemove, onTwoStepOff }: { a: Account; 
         </li>
       </ul>
       <div className="account-actions">
+        <Link className="btn-sm btn-with-icon" to={`/settings/my-stats/${a.id}`}>
+          <Icon name="activity" size={14} /> {t('View stats')}
+        </Link>
         <button className="btn-sm btn-with-icon" onClick={onEdit}>
           <Icon name="sliders" size={14} /> {t('Edit')}
         </button>
@@ -701,7 +704,7 @@ function Accounts() {
   )
 }
 
-// Settings > Account & Access > Your profile: your name, password and request messages.
+// Settings > People and access > Your profile: your name, password and request messages.
 export default function Profile() {
   const { user } = useAuth()
   const location = useLocation()
@@ -733,7 +736,7 @@ export default function Profile() {
   )
 }
 
-// Settings > Account & Access > Security: how you sign in and the keys that act as you.
+// Settings > People and access > Security: how you sign in and the keys that act as you.
 export function SecuritySettings() {
   const { user } = useAuth()
   const local = !user?.source || user.source === 'local'
@@ -750,7 +753,7 @@ export function SecuritySettings() {
   )
 }
 
-// Settings > Account & Access > Linked services: the accounts and devices you connect to yours.
+// Settings > People and access > Linked services: the accounts and devices you connect to yours.
 export function ServicesSettings() {
   const { user } = useAuth()
   if (user?.role === 'viewer') return <p className="hint">{t('View-only accounts have nothing to link here.')}</p>
@@ -775,7 +778,7 @@ export function AllAccounts() {
   )
 }
 
-// Settings > Account & Access > Requests and reports (administrators).
+// Settings > People and access > Requests and reports (administrators).
 export function RequestsSettings() {
   return (
     <div className="settings-stack">
@@ -784,7 +787,7 @@ export function RequestsSettings() {
   )
 }
 
-// Settings > Account & Access > Ways to sign in: password, passkeys, single sign-on, a
+// Settings > People and access > Ways to sign in: password, passkeys, single sign-on, a
 // directory and a login proxy (administrators).
 export function SignInSettings() {
   return (

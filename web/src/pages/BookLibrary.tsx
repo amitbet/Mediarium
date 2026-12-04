@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { Link } from 'react-router-dom'
+import { useOpenFromList } from '../useTwoPane'
 import { api, isRequested, type Book, type BookFormat, type BookFound, type QueueItem } from '../api'
 import BookImport from '../components/BookImport'
 import { listenPath, openBookApp, readPath } from '../bookshelf/open'
@@ -11,10 +12,25 @@ import { useToast } from '../components/Toast'
 import FilterToggle from '../components/FilterToggle'
 import { t } from '../i18n'
 import { useUrlState } from '../useUrlState'
+import { useAddSearchNow } from '../useAddSearchNow'
 import { useModules } from '../ModulesContext'
 import { looseIncludes } from '../looseText'
 
-type Sort = 'added' | 'title' | 'author'
+// Books of a series together, in reading order; books without a series after them, by title.
+export function bySeries(a: { title: string; seriesName?: string; seriesPosition?: string }, b: { title: string; seriesName?: string; seriesPosition?: string }): number {
+  const an = (a.seriesName ?? '').trim()
+  const bn = (b.seriesName ?? '').trim()
+  if (an && !bn) return -1
+  if (!an && bn) return 1
+  if (an !== bn) return an.localeCompare(bn)
+  const ap = parseFloat(a.seriesPosition ?? '')
+  const bp = parseFloat(b.seriesPosition ?? '')
+  if (!Number.isNaN(ap) && !Number.isNaN(bp) && ap !== bp) return ap - bp
+  if (!Number.isNaN(ap) !== !Number.isNaN(bp)) return Number.isNaN(ap) ? 1 : -1
+  return a.title.localeCompare(b.title)
+}
+
+type Sort = 'added' | 'title' | 'author' | 'series'
 
 export const FORMAT_WORD: Record<BookFormat, string> = { ebook: 'ebook', audiobook: 'audiobook' }
 export const FORMAT_PLURAL: Record<BookFormat, string> = { ebook: 'ebooks', audiobook: 'audiobooks' }
@@ -60,6 +76,7 @@ export default function BookLibrary({
   reload: () => void
   admin: boolean
 }) {
+  const openFromList = useOpenFromList()
   // The search and filters live in the address, so Back from a book returns to the same list.
   const [filtersOpen, setFiltersOpen] = useState(false)
   const [ui, patchUi] = useUrlState({ bq: '', bf: 'all', bs: 'added' })
@@ -84,6 +101,7 @@ export default function BookLibrary({
     const list = mine.filter((b) => test(bookState(b, format, queue)) && (!needle || looseIncludes(b.title, needle) || looseIncludes(b.author, needle)))
     if (sort === 'title') list.sort((a, b) => a.title.localeCompare(b.title))
     else if (sort === 'author') list.sort((a, b) => a.author.localeCompare(b.author) || a.title.localeCompare(b.title))
+    else if (sort === 'series') list.sort(bySeries)
     else list.sort((a, b) => b.addedAt.localeCompare(a.addedAt))
     return list
   }, [books, mine, filter, text, sort, format, queue])
@@ -103,6 +121,7 @@ export default function BookLibrary({
             { value: 'added', label: t('Recently added') },
             { value: 'title', label: t('Title') },
             { value: 'author', label: t('Author') },
+            { value: 'series', label: t('Series') },
           ]}
         />
         <div className="toolbar-end">
@@ -171,7 +190,7 @@ export default function BookLibrary({
             return (
               <PosterCard
                 key={b.id}
-                to={`/book/${b.id}`}
+                to={openFromList(`/book/${b.id}`)}
                 kind={format === 'audiobook' ? 'audiobook' : 'book'}
                 poster={b.coverUrl}
                 title={b.title}
@@ -208,6 +227,8 @@ function AddBook({ format, onAdded }: { format: BookFormat; onAdded: () => void 
   const [both, setBoth] = useState(false)
   const [asked, setAsked] = useState<ReadonlySet<string>>(new Set())
   const [busy, setBusy] = useState('')
+  // Searching when a book is added follows Settings > Finding releases > Automatic searching.
+  const { searchNow } = useAddSearchNow()
 
   useEffect(() => {
     const term = q.trim()
@@ -245,14 +266,14 @@ function AddBook({ format, onAdded }: { format: BookFormat; onAdded: () => void 
         googleId: f.googleId,
         ebook: format === 'ebook' || wantOther,
         audiobook: format === 'audiobook' || wantOther,
-        searchNow: true,
+        searchNow,
       })
       if (isRequested(b)) {
         toast.success(b.message)
         setAsked((s) => new Set(s).add(f.key)) // the button stays off, so the same request isn't sent twice
         return
       }
-      toast.success(t('{title} added. Mediarium is looking for it now.', { title: b.title }))
+      toast.success(searchNow ? t('{title} added. Mediarium is looking for it now.', { title: b.title }) : t('{title} added.', { title: b.title }))
       setResults((r) => r?.map((x) => (x.key === f.key ? { ...x, libraryId: b.id } : x)) ?? r)
       onAdded()
     } catch (e) {

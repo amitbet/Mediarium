@@ -26,6 +26,9 @@ type Protocol string
 const (
 	ProtocolUsenet  Protocol = "usenet"
 	ProtocolTorrent Protocol = "torrent"
+	// ProtocolSoulseek is music from Soulseek through the person's slskd
+	// (api/soulseek.go); no indexer gives it, only the album search.
+	ProtocolSoulseek Protocol = "soulseek"
 )
 
 // Kind says how an indexer is searched.
@@ -67,12 +70,23 @@ type Instance struct {
 	// RequestsPerDay is the daily limit a person set for the indexer; 0 = none
 	// set, so what the indexer itself reported (if anything) is used.
 	RequestsPerDay int
+	// GrabsPerDay is the most releases Mediarium grabs from this indexer by
+	// itself in a UTC day; 0 = no limit. Searching it is not limited by this,
+	// and a person can still grab by hand.
+	GrabsPerDay int
+	// ManualOnly keeps the indexer out of everything Mediarium starts by itself
+	// (automatic searches, the check for new releases, IRC announces): it is only
+	// asked by a search a person starts.
+	ManualOnly bool
 	// MinSeeders is the fewest seeders a torrent release from this indexer needs
 	// to be picked by itself; 0 = off. Usenet indexers ignore it.
 	MinSeeders int
 	// ExtraCategories are category numbers the indexer is searched in besides the
 	// standard ones, per kind of media (see ExtraCategories).
 	ExtraCategories ExtraCategories
+	// TorrentRoute is where torrents from this indexer are downloaded: one of
+	// the Route constants, empty for the usual order.
+	TorrentRoute string
 	// SecretError is set when the saved key or password of this indexer could
 	// not be read (usually a secret.key that does not belong to the database).
 	// The indexer is still listed, so it can be fixed, but it is never searched.
@@ -127,6 +141,24 @@ func ParsePriority(v any) (int, bool) {
 	return 0, false
 }
 
+// Where a torrent is downloaded. An indexer can ask for one of them; empty
+// follows the usual order (client, then debrid, then built-in).
+const (
+	RouteClient  = "client"  // the download client (qBittorrent and the like)
+	RouteDebrid  = "debrid"  // the debrid service
+	RouteBuiltin = "builtin" // the built-in torrent client
+)
+
+// CleanTorrentRoute keeps a stored route to the known ones; anything else is
+// the usual order.
+func CleanTorrentRoute(r string) string {
+	switch r {
+	case RouteClient, RouteDebrid, RouteBuiltin:
+		return r
+	}
+	return ""
+}
+
 // MinSeedersMax is the largest minimum a person can set.
 const MinSeedersMax = 1000
 
@@ -160,6 +192,11 @@ type Outcome struct {
 	Elapsed   time.Duration
 	Results   []Result
 	Err       error
+	// Query is the text this indexer was asked for (after SearchText) and
+	// Categories the standard categories that went with it, so a search can
+	// show what was sent.
+	Query      string
+	Categories []int
 	// Skipped is set when the indexer was not asked because it is paused after
 	// repeated failures (see Tracker); PausedUntil says until when. Err is nil
 	// then: a paused indexer is not a new problem.
@@ -214,6 +251,16 @@ func SearchAll(ctx context.Context, instances []Instance, query string, categori
 			}
 			slog.Warn("indexers: asking an indexer that has reached its daily limit, because a person started the search", "indexer", inst.Name)
 		}
+		if inst.ManualOnly && !manual {
+			outcomes[i] = Outcome{IndexerName: inst.Name, Skipped: true, LimitNote: ManualOnlyNote}
+			continue
+		}
+		if gq := inst.GrabQuota(); gq.Reached && !manual {
+			// Its releases would not be grabbed anyway, so leave it out of the
+			// automatic searches and let the others find something else.
+			outcomes[i] = Outcome{IndexerName: inst.Name, Skipped: true, PausedUntil: gq.BackAt, LimitNote: gq.Message(nil)}
+			continue
+		}
 		wg.Add(1)
 		go func(i int, inst Instance, limitNote string) {
 			defer wg.Done()
@@ -263,6 +310,14 @@ func SearchAll(ctx context.Context, instances []Instance, query string, categori
 				if client.ExtraRequests > 0 {
 					inst.Tracker.CountRequest(inst.ID, client.ExtraRequests)
 				}
+				// An indexer that takes the show's or film's id is asked by id too.
+				if err == nil {
+					byID, n := client.SearchByID(reqCtx, categories)
+					if n > 0 {
+						inst.Tracker.CountRequest(inst.ID, n)
+					}
+					results = mergeByLink(results, byID)
+				}
 			}
 			for j := range results {
 				results[j].Protocol = inst.Protocol
@@ -270,8 +325,10 @@ func SearchAll(ctx context.Context, instances []Instance, query string, categori
 					results[j].Protocol = ProtocolTorrent
 				}
 				results[j].Priority = inst.Priority
+				results[j].IndexerID = inst.ID
 				if results[j].Protocol == ProtocolTorrent {
 					results[j].MinSeeders = inst.MinSeeders
+					results[j].TorrentRoute = inst.TorrentRoute
 				}
 			}
 			outcomes[i] = Outcome{IndexerName: inst.Name, Results: results, Err: err, LimitNote: limitNote}
@@ -288,6 +345,7 @@ func SearchAll(ctx context.Context, instances []Instance, query string, categori
 	wg.Wait()
 	for i, inst := range enabled {
 		outcomes[i].IndexerID, outcomes[i].Protocol = inst.ID, inst.Protocol
+		outcomes[i].Query, outcomes[i].Categories = query, categories
 	}
 	if ctx.Err() == nil {
 		for _, o := range outcomes {
@@ -345,7 +403,7 @@ func MergeResults(outcomes []Outcome) []Result {
 	// Several queries for one thing (S00E05 and the special's title, an
 	// anime's season and absolute number) often bring back the same release
 	// from the same indexer: it is listed once.
-	seen := map[[3]string]bool{}
+	seen := map[string]bool{}
 	// The same release often comes from several indexers: parse each name once.
 	parsed := map[string]*parser.Release{}
 	for _, o := range outcomes {
@@ -353,11 +411,9 @@ func MergeResults(outcomes []Outcome) []Result {
 			continue
 		}
 		for _, r := range o.Results {
-			key := [3]string{r.IndexerName, r.DownloadURL, r.Title}
-			if r.DownloadURL != "" && seen[key] {
+			if seenRelease(seen, r) {
 				continue
 			}
-			seen[key] = true
 			p := parsed[r.Title]
 			if p == nil {
 				rel := parser.Parse(r.Title)

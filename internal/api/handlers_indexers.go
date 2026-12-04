@@ -43,6 +43,11 @@ type indexerPayload struct {
 	// ExtraCategories are category numbers the indexer is also searched in, per
 	// kind of media ("movies", "tv", "music", "books", "audiobooks").
 	ExtraCategories map[string][]int `json:"extraCategories"`
+	// TorrentRoute is where torrents from this indexer are downloaded:
+	// "client", "debrid", "builtin", or empty for the usual order.
+	TorrentRoute string `json:"torrentRoute"`
+	// FromProwlarr is set for an indexer the linked Prowlarr keeps in step.
+	FromProwlarr bool `json:"fromProwlarr,omitempty"`
 	// Back-off: set while searches skip the indexer after repeated failures.
 	Failures    int    `json:"failures,omitempty"`    // failures in a row
 	PausedUntil string `json:"pausedUntil,omitempty"` // RFC 3339; searches skip the indexer until then
@@ -50,11 +55,17 @@ type indexerPayload struct {
 	PausedWhy   string `json:"pausedWhy,omitempty"`   // why the last failure happened, for example "it could not be reached"
 	// Daily limit: RequestsPerDay is what a person set (0 = none); DailyLimit is
 	// the limit in use, set or learned from the indexer (0 = none known).
-	RequestsPerDay int    `json:"requestsPerDay"`
-	DailyLimit     int    `json:"dailyLimit,omitempty"`
-	LimitLearned   bool   `json:"limitLearned,omitempty"`  // DailyLimit came from the indexer's own answers
-	RequestsToday  int    `json:"requestsToday,omitempty"` // requests Mediarium made to it today (UTC)
-	LimitNote      string `json:"limitNote,omitempty"`     // plain words, while automatic searches leave the indexer alone
+	RequestsPerDay int `json:"requestsPerDay"`
+	// GrabsPerDay is the most releases Mediarium grabs from it by itself in a day
+	// (0 = no limit); GrabsToday is how many it has grabbed today (UTC).
+	GrabsPerDay int `json:"grabsPerDay"`
+	GrabsToday  int `json:"grabsToday,omitempty"`
+	// ManualOnly keeps it out of everything Mediarium starts by itself.
+	ManualOnly    bool   `json:"manualOnly,omitempty"`
+	DailyLimit    int    `json:"dailyLimit,omitempty"`
+	LimitLearned  bool   `json:"limitLearned,omitempty"`  // DailyLimit came from the indexer's own answers
+	RequestsToday int    `json:"requestsToday,omitempty"` // requests Mediarium made to it today (UTC)
+	LimitNote     string `json:"limitNote,omitempty"`     // plain words, while automatic searches leave the indexer alone
 	// RSSEveryMinutes is how often the check for new releases reads this indexer,
 	// when its daily limit makes that less often than the general setting.
 	RSSEveryMinutes int    `json:"rssEveryMinutes,omitempty"`
@@ -71,7 +82,7 @@ func (p indexerPayload) isCardigann() bool {
 func (s *Server) toIndexerPayload(inst indexers.Instance) indexerPayload {
 	p := indexerPayload{
 		ID: inst.ID, Name: inst.Name, Kind: string(inst.Kind), DefinitionID: inst.DefinitionID, BaseURL: inst.BaseURL,
-		Protocol: string(inst.Protocol), Enabled: inst.Enabled, LastTestError: inst.LastTestError, RequestsPerDay: inst.RequestsPerDay, MinSeeders: inst.MinSeeders, ExtraCategories: inst.ExtraCategories,
+		Protocol: string(inst.Protocol), Enabled: inst.Enabled, LastTestError: inst.LastTestError, RequestsPerDay: inst.RequestsPerDay, GrabsPerDay: inst.GrabsPerDay, ManualOnly: inst.ManualOnly, MinSeeders: inst.MinSeeders, ExtraCategories: inst.ExtraCategories, TorrentRoute: inst.TorrentRoute,
 		HasAPIKey: inst.APIKey != "", Priority: indexerRank(inst.Priority),
 	}
 	if !inst.LastTestAt.IsZero() {
@@ -117,9 +128,14 @@ func (s *Server) handleListIndexers(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	linked := map[int64]bool{}
+	for _, id := range s.prowlarrLinks() {
+		linked[id] = true
+	}
 	out := make([]indexerPayload, len(list))
 	for i, inst := range list {
 		out[i] = s.toIndexerPayload(inst)
+		out[i].FromProwlarr = linked[inst.ID]
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -156,7 +172,7 @@ func (s *Server) handleCreateIndexer(w http.ResponseWriter, r *http.Request) {
 	}
 	created, err := s.IndexerRepo.Create(indexers.Instance{
 		Name: req.Name, DefinitionID: req.DefinitionID, BaseURL: req.BaseURL, APIKey: req.APIKey, Protocol: protocol, Enabled: true,
-		RequestsPerDay: req.RequestsPerDay, MinSeeders: req.MinSeeders,
+		RequestsPerDay: req.RequestsPerDay, GrabsPerDay: indexers.ClampGrabsPerDay(req.GrabsPerDay), ManualOnly: req.ManualOnly, MinSeeders: req.MinSeeders, TorrentRoute: indexers.CleanTorrentRoute(req.TorrentRoute),
 		ExtraCategories: indexers.ExtraCategories(req.ExtraCategories).Normalize(),
 	}, nil)
 	if err != nil {
@@ -268,7 +284,7 @@ func (s *Server) createCardigannIndexer(w http.ResponseWriter, r *http.Request, 
 	}
 	created, err := s.IndexerRepo.Create(indexers.Instance{
 		Name: name, Kind: indexers.KindCardigann, DefinitionID: sum.ID, BaseURL: base, Protocol: protocol,
-		Enabled: true, Settings: settingsMap, RequestsPerDay: req.RequestsPerDay, MinSeeders: req.MinSeeders,
+		Enabled: true, Settings: settingsMap, RequestsPerDay: req.RequestsPerDay, GrabsPerDay: indexers.ClampGrabsPerDay(req.GrabsPerDay), ManualOnly: req.ManualOnly, MinSeeders: req.MinSeeders, TorrentRoute: indexers.CleanTorrentRoute(req.TorrentRoute),
 		ExtraCategories: indexers.ExtraCategories(req.ExtraCategories).Normalize(),
 	}, sum.IsSecret)
 	if err != nil {
@@ -298,7 +314,7 @@ func siteAddressAllowed(w http.ResponseWriter, sum indexers.DefinitionSummary, a
 		case indexers.AddrTooLong:
 			writeError(w, http.StatusBadRequest, "The address is too long. It can have at most 200 characters.")
 		case indexers.AddrUserInfo:
-			writeError(w, http.StatusBadRequest, "Leave the user name and password out of the address. Sign-in details go in the site's settings.")
+			writeError(w, http.StatusBadRequest, "Leave the username and password out of the address. Sign-in details go in the site's settings.")
 		case indexers.AddrQuery:
 			writeError(w, http.StatusBadRequest, fmt.Sprintf("Leave everything after a ? or # out of the address. Use only the server and the port, for example %s.", localSiteExample))
 		default:
@@ -323,12 +339,21 @@ type indexerUpdate struct {
 	// RequestsPerDay is the most requests a day Mediarium makes to the indexer
 	// (0 = no limit set). Left out keeps the saved value.
 	RequestsPerDay *int `json:"requestsPerDay"`
+	// GrabsPerDay is the most releases Mediarium grabs from the indexer by
+	// itself in a day (0 = no limit). Left out keeps the saved value.
+	GrabsPerDay *int `json:"grabsPerDay"`
+	// ManualOnly keeps the indexer out of automatic searches. Left out keeps
+	// the saved value.
+	ManualOnly *bool `json:"manualOnly"`
 	// MinSeeders is the fewest seeders a torrent needs to be grabbed by itself
 	// (0 = off). Left out keeps the saved value.
 	MinSeeders *int `json:"minSeeders"`
 	// ExtraCategories replaces the extra category numbers (an empty object
 	// clears them). Left out keeps the saved ones.
 	ExtraCategories map[string][]int `json:"extraCategories"`
+	// TorrentRoute is where torrents from this indexer go: "client", "debrid",
+	// "builtin", or "" for the usual order. Left out keeps the saved value.
+	TorrentRoute *string `json:"torrentRoute"`
 }
 
 // handleUpdateIndexer edits a saved indexer. Every field is optional: what
@@ -369,6 +394,12 @@ func (s *Server) handleUpdateIndexer(w http.ResponseWriter, r *http.Request) {
 		}
 		inst.RequestsPerDay = *req.RequestsPerDay
 	}
+	if req.GrabsPerDay != nil {
+		inst.GrabsPerDay = indexers.ClampGrabsPerDay(*req.GrabsPerDay)
+	}
+	if req.ManualOnly != nil {
+		inst.ManualOnly = *req.ManualOnly
+	}
 	if req.MinSeeders != nil {
 		if rejectBad(w, checkMinSeeders(*req.MinSeeders)) {
 			return
@@ -381,6 +412,14 @@ func (s *Server) handleUpdateIndexer(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		inst.ExtraCategories = extra.Normalize()
+	}
+	if req.TorrentRoute != nil {
+		route := strings.TrimSpace(*req.TorrentRoute)
+		if route != indexers.CleanTorrentRoute(route) {
+			writeError(w, http.StatusBadRequest, "Choose where torrents from this indexer go: the usual order, the download client, the debrid service or the built-in client.")
+			return
+		}
+		inst.TorrentRoute = route
 	}
 	var secret indexers.Secrets
 	if inst.IsCardigann() {

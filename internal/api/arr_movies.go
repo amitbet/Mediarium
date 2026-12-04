@@ -12,6 +12,7 @@ import (
 
 	"github.com/rdborg/mediarium/internal/library"
 	"github.com/rdborg/mediarium/internal/metadata"
+	"github.com/rdborg/mediarium/internal/origin"
 	"github.com/rdborg/mediarium/internal/quality"
 )
 
@@ -27,6 +28,8 @@ type arrMovieFile struct {
 	ReleaseGroup string          `json:"releaseGroup,omitempty"`
 	Quality      arrQualityModel `json:"quality"`
 	Languages    []arrLanguage   `json:"languages"`
+	// QualityCutoffNotMet is always false: apps such as Arrmatey refuse a file without it.
+	QualityCutoffNotMet bool `json:"qualityCutoffNotMet"`
 	// MediaInfo is what Mediarium read from the file's headers; left out until it has.
 	MediaInfo *arrMediaInfo `json:"mediaInfo,omitempty"`
 }
@@ -357,10 +360,11 @@ func (s *Server) arrAddMovie(w http.ResponseWriter, r *http.Request) {
 	if problem != "" {
 		rootPath = s.newMovieFolder()
 	}
+	rootPath = s.animeMovieFolderFor(*tm, rootPath)
 	created, err := s.MovieRepo.Add(library.Movie{
 		TMDBID: tm.TMDBID, Title: tm.Title, Year: tm.Year(), Overview: tm.Overview, PosterPath: tm.PosterPath,
 		Monitored: monitored, ReleaseDate: tm.ReleaseDate, NoUpgrade: true, AddedBy: userID,
-		Genres: s.TMDB().MovieGenres(r.Context(), *tm), RootPath: rootPath,
+		Genres: s.TMDB().MovieGenres(r.Context(), *tm), RootPath: rootPath, Origin: origin.Origin{Kind: origin.API},
 	})
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())

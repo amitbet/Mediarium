@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/rdborg/mediarium/internal/music"
+	"github.com/rdborg/mediarium/internal/origin"
 )
 
 // The Lidarr part of the arr-style API (see arr.go): artists and albums,
@@ -27,6 +29,13 @@ type arrArtistStats struct {
 type arrLink struct {
 	URL  string `json:"url"`
 	Name string `json:"name"`
+}
+
+// arrRatings is Lidarr's votes and value; Mediarium has no ratings to give, so both are 0,
+// but apps such as Arrmatey refuse an artist or album without the field.
+type arrRatings struct {
+	Votes int     `json:"votes"`
+	Value float64 `json:"value"`
 }
 
 type arrArtist struct {
@@ -52,6 +61,7 @@ type arrArtist struct {
 	Genres            []string        `json:"genres"`
 	Images            []arrImage      `json:"images"`
 	Links             []arrLink       `json:"links"`
+	Ratings           arrRatings      `json:"ratings"`
 	Statistics        *arrArtistStats `json:"statistics,omitempty"`
 }
 
@@ -70,6 +80,7 @@ type arrAlbum struct {
 	Genres         []string        `json:"genres"`
 	Images         []arrImage      `json:"images"`
 	Links          []arrLink       `json:"links"`
+	Ratings        arrRatings      `json:"ratings"`
 	Statistics     *arrArtistStats `json:"statistics,omitempty"`
 	Artist         *arrArtist      `json:"artist,omitempty"`
 }
@@ -255,14 +266,14 @@ func (s *Server) arrAddArtist(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	userID, _ := requester(r)
-	artist, albums, err := s.addArtistFromMusicBrainz(r.Context(), req.ForeignArtistID, monitor, profileID, userID)
+	artist, albums, err := s.addArtistFromMusicBrainz(r.Context(), req.ForeignArtistID, monitor, profileID, userID, origin.Origin{Kind: origin.API})
 	if err != nil {
 		writeUpstreamError(w, "add that artist", err)
 		return
 	}
 	if req.AddOptions != nil && req.AddOptions.SearchForMissingAlbums && monitor != monitorNone {
 		id := artist.ID
-		s.background(func() { s.searchArtistAlbums(id) })
+		s.background(func() { s.searchArtistAlbums(context.Background(), id) })
 	}
 	writeJSON(w, http.StatusCreated, toArrArtist(artist, len(albums), 0))
 }

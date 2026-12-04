@@ -169,6 +169,14 @@ type Profile struct {
 	// limit). See SizeAllowed.
 	MaxSizeGB float64
 
+	// Two limits that are not part of the profile but of the install, set when
+	// the profiles are loaded (never saved): CapGB is the largest release
+	// Settings > Downloading allows for any profile (0 = none), and RoomBytes
+	// is how big a release can be and still leave the disk its reserve (0 =
+	// not known or not limited). See SizeAllowed.
+	CapGB     float64
+	RoomBytes int64
+
 	// Fallback lists other profiles (by id) that an automatic search tries,
 	// in this order, when nothing it found is acceptable to this profile.
 	// Only this profile's own list is used (a fallback's fallbacks are not
@@ -187,6 +195,11 @@ type Profile struct {
 	// release that doesn't say it is in a wanted language is not accepted
 	// either (see FitLanguageOnly). Off leaves the fallbacks in place.
 	LanguageOnly bool
+	// IgnoreExtraLanguages is the switch "Extra languages don't change the
+	// ranking", filled in with Language and not stored with the profile. When
+	// it is on, a release that has a wanted language ranks the same whether
+	// it names only that language or also others (see FitLanguageWith).
+	IgnoreExtraLanguages bool
 	// OriginalLanguage is the language the title being judged was made in (a
 	// name such as "Japanese"), filled in by whoever loads the profile for a
 	// decision about one film or show. Custom formats with an "Original"
@@ -209,6 +222,10 @@ type Profile struct {
 	// SkipBadReleases leaves out releases nobody wants (see badreleases.go)
 	// and prefers a group's PROPER/REPACK over its broken release.
 	SkipBadReleases bool
+	// ArrExtra is what the Radarr and Sonarr style API last wrote that has no
+	// field here (see internal/api/arr_recyclarr_profiles.go): kept so it can be read back. Empty for a
+	// profile made in Mediarium.
+	ArrExtra string
 }
 
 // Chain is the profile followed by its resolved fallbacks, in the order an
@@ -302,6 +319,14 @@ func (p Profile) TitleAllowedRel(title string, rel parser.Release) (bool, string
 	return p.titleAllowed(knownRel(title, rel))
 }
 
+// TitleAllowedRelSized is TitleAllowedRel for a release of a known size in
+// bytes, so the size conditions of the custom formats count.
+func (p Profile) TitleAllowedRelSized(title string, rel parser.Release, size int64) (bool, string) {
+	l := knownRel(title, rel)
+	l.size = size
+	return p.titleAllowed(l)
+}
+
 func (p Profile) titleAllowed(l *lazyRel) (bool, string) {
 	title := l.title
 	if ok, why := p.formatRestrictions(l); !ok {
@@ -330,8 +355,13 @@ func (p Profile) titleAllowed(l *lazyRel) (bool, string) {
 // Score is the summed score of every preferred term the title matches, plus
 // its custom-format score.
 func (p Profile) Score(title string) int {
+	return p.ScoreSized(title, 0)
+}
+
+// ScoreSized is Score for a release of a known size in bytes.
+func (p Profile) ScoreSized(title string, size int64) int {
 	norm := normalizeForMatch(title)
-	total, _ := p.FormatScore(title)
+	total, _ := p.FormatScoreSized(title, size)
 	total += p.fixScore(title)
 	for _, pr := range p.Preferred {
 		if containsTerm(norm, pr.Term) {

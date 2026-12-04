@@ -35,6 +35,13 @@ const (
 // indexer, whatever the schedule of the monitor is.
 const ProbeInterval = 6 * time.Hour
 
+// PausedProbeInterval is the least time between two checks of an indexer that
+// is paused after failures (other than being asked too often). The check is the
+// small "what do you support" question, and when it works the pause is lifted,
+// so an indexer that came back, or whose key was refused for a while, does not
+// stay left out for hours until a person presses Test.
+const PausedProbeInterval = 30 * time.Minute
+
 // DailyLimit is what an indexer's "limit reached" answer says.
 type DailyLimit struct {
 	Used   int       // requests used today, 0 when the answer does not say
@@ -402,6 +409,10 @@ func (t *Tracker) ProbeAdvice(id int64, setLimit int) Probe {
 		return ProbeSkipWait
 	}
 	now := t.now()
+	interval := ProbeInterval
+	if h, _ := t.Health(id); h.Paused(now) && !strings.Contains(h.Reason, "too many requests") {
+		interval = PausedProbeInterval
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.limits.init()
@@ -409,7 +420,7 @@ func (t *Tracker) ProbeAdvice(id int64, setLimit int) Probe {
 	if !ok.IsZero() && ok.After(probed) && !failed.After(ok) && now.Sub(ok) < ProbeInterval {
 		return ProbeSkipWorks
 	}
-	if !probed.IsZero() && now.Sub(probed) < ProbeInterval {
+	if !probed.IsZero() && now.Sub(probed) < interval {
 		return ProbeSkipWait
 	}
 	return ProbeNow
@@ -440,4 +451,59 @@ func AsManual(ctx context.Context) context.Context {
 func isManual(ctx context.Context) bool {
 	v, _ := ctx.Value(manualKey{}).(bool)
 	return v
+}
+
+// ManualOnlyNote says why automatic searches leave an indexer alone that was
+// set to be used only by hand.
+const ManualOnlyNote = "Only used when you search by hand."
+
+// maxGrabsPerDay is the largest daily grab limit that can be set.
+const maxGrabsPerDay = 100000
+
+// ClampGrabsPerDay keeps a daily grab limit to 0 (none) or a sensible number.
+func ClampGrabsPerDay(n int) int {
+	return min(max(n, 0), maxGrabsPerDay)
+}
+
+// GrabQuota is where an indexer stands against its daily grab limit.
+type GrabQuota struct {
+	Limit   int       // grabs allowed a day; 0 = no limit
+	Used    int       // grabs made today (UTC)
+	Reached bool      // no more automatic grabs today
+	BackAt  time.Time // midnight UTC, when Reached
+}
+
+// Message says in plain words why automatic searches leave the indexer alone
+// ("" when they do not).
+func (q GrabQuota) Message(loc *time.Location) string {
+	if !q.Reached {
+		return ""
+	}
+	return fmt.Sprintf("Grab limit of %d reached. It is used again after midnight (UTC).", q.Limit)
+}
+
+// GrabsToday is how many releases were grabbed from the indexer today (UTC).
+func (t *Tracker) GrabsToday(id int64) int {
+	if t == nil || t.db == nil {
+		return 0
+	}
+	var n int
+	day := t.now().UTC().Format(dayFmt)
+	if err := t.db.QueryRow(`SELECT COALESCE(SUM(grabs), 0) FROM indexer_stats WHERE indexer_id = ? AND day = ?`, id, day).Scan(&n); err != nil {
+		return 0
+	}
+	return n
+}
+
+// GrabQuota reads the indexer's grab limit against what was grabbed today.
+func (inst Instance) GrabQuota() GrabQuota {
+	q := GrabQuota{Limit: inst.GrabsPerDay}
+	if inst.GrabsPerDay <= 0 || inst.Tracker == nil {
+		return q
+	}
+	q.Used = inst.Tracker.GrabsToday(inst.ID)
+	if q.Used >= inst.GrabsPerDay {
+		q.Reached, q.BackAt = true, nextMidnight(inst.Tracker.now())
+	}
+	return q
 }

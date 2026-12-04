@@ -7,6 +7,7 @@ import { t } from './i18n'
 import { AuthProvider, useAuth } from './AuthContext'
 import { ModulesProvider } from './ModulesContext'
 import AppShell from './components/AppShell'
+import TwoPane from './components/TwoPane'
 import ErrorBoundary from './components/ErrorBoundary'
 import Dashboard from './pages/Dashboard'
 import Splash from './components/Splash'
@@ -14,6 +15,7 @@ import Login from './pages/Login'
 import MusicAlbumRedirect from './pages/MusicAlbumRedirect'
 import NotFound from './pages/NotFound'
 import SettingsLayout from './pages/settings/SettingsLayout'
+import SettingsOverview from './pages/settings/SettingsOverview'
 import { SETTINGS_REDIRECTS } from './settingsNav'
 
 // Mediarium Books (reader and player), an app of its own, loaded when opened.
@@ -67,6 +69,7 @@ const MusicImport = lazy(() => import('./pages/MusicImport'))
 const MusicPlaylists = lazy(() => import('./pages/MusicPlaylists').then((m) => ({ default: m.MusicPlaylists })))
 const MusicPlaylistPage = lazy(() => import('./pages/MusicPlaylists').then((m) => ({ default: m.MusicPlaylistPage })))
 const Statistics = lazy(() => import('./pages/Statistics'))
+const MyStats = lazy(() => import('./pages/MyStats'))
 const ManualImport = lazy(() => import('./pages/ManualImport'))
 const ReleaseSearch = lazy(() => import('./pages/ReleaseSearch'))
 const About = lazy(() => import('./pages/About'))
@@ -174,18 +177,21 @@ function Gate() {
         <Route path="/discover" element={<Discover />} />
         <Route path="/discover/all" element={<DiscoverAll />} />
         <Route path="/discover/music" element={<MusicDiscoverAll />} />
-        <Route path="/library" element={<Library />} />
+        {/* The Library and the pages opened from it share one layout: on a tablet the list stays beside the open page. */}
+        <Route element={<TwoPane list={(pane) => <Library pane={pane} />} />}>
+          <Route path="/library" element={null} />
+          <Route path="/title/:tmdbId" element={<MovieDetail />} />
+          <Route path="/series/:id" element={<SeriesDetail />} />
+          <Route path="/book/:id" element={<BookDetail />} />
+          <Route path="/music/artist/:id" element={<MusicArtist />} />
+        </Route>
         <Route path="/import" element={<AdminOnly fallback="/library"><ImportLibrary /></AdminOnly>} />
-        <Route path="/music/artist/:id" element={<MusicArtist />} />
         <Route path="/music/playlists" element={<MusicPlaylists />} />
         <Route path="/music/playlists/:id" element={<MusicPlaylistPage />} />
         <Route path="/music/album/:id" element={<MusicAlbumRedirect />} />
         <Route path="/music/release/:mbid" element={<MusicRelease />} />
-        <Route path="/book/:id" element={<BookDetail />} />
         <Route path="/books/work/:key" element={<BookWork />} />
         <Route path="/music/import" element={<AdminOnly fallback="/library"><MusicImport /></AdminOnly>} />
-        <Route path="/title/:tmdbId" element={<MovieDetail />} />
-        <Route path="/series/:id" element={<SeriesDetail />} />
         <Route path="/show/:tmdbId" element={<ShowDetail />} />
         <Route path="/person/:id" element={<Person />} />
         <Route path="/wanted" element={<Upcoming tab="wanted" />} />
@@ -195,7 +201,7 @@ function Gate() {
         <Route path="/help" element={<Guide />} />
         <Route path="/help/:topic" element={<Guide />} />
         <Route path="/settings" element={<SettingsLayout />}>
-          <Route index element={<Navigate to="general" replace />} />
+          <Route index element={<SettingsOverview />} />
           <Route path="modules" element={<AdminOnly><ModulesSettings /></AdminOnly>} />
           <Route path="media" element={<AdminOnly><MediaSettings /></AdminOnly>} />
           <Route path="naming" element={<AdminOnly><NamingSettings /></AdminOnly>} />
@@ -226,6 +232,8 @@ function Gate() {
           <Route path="logs" element={<AdminOnly><LogsSettings /></AdminOnly>} />
           <Route path="about" element={<About />} />
           <Route path="statistics" element={<Statistics />} />
+          <Route path="my-stats" element={<MyStats />} />
+          <Route path="my-stats/:id" element={<AdminOnly><MyStats /></AdminOnly>} />
           {SETTINGS_REDIRECTS.map(([from, to]) => (
             <Route key={from} path={from.replace('/settings/', '')} element={<Navigate to={to} replace />} />
           ))}

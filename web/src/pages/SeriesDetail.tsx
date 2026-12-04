@@ -1,5 +1,6 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
+import LoadFailed from '../components/LoadFailed'
 import Icon from '../components/Icon'
 import InfoTip from '../components/InfoTip'
 import ProfilePicker from '../components/ProfilePicker'
@@ -7,7 +8,9 @@ import TitleTags from '../components/Tags'
 import WatchedLine from '../components/WatchedLine'
 import NumberingCard from '../components/NumberingCard'
 import SeriesTypePicker from '../components/SeriesTypePicker'
+import EpisodeOrderPicker from '../components/EpisodeOrderPicker'
 import FileChips from '../components/FileChips'
+import ReleaseGroupEdit from '../components/ReleaseGroupEdit'
 import ShortFile from '../components/ShortFile'
 import { redoAnswerText } from '../shortFile'
 import Switch from '../components/Switch'
@@ -15,6 +18,7 @@ import MonitorModePicker from '../components/MonitorModePicker'
 import TitleHero from '../components/TitleHero'
 import WatchLinks from '../components/WatchLinks'
 import FolderLine from '../components/FolderLine'
+import { originText } from '../origin'
 import LocateDialog from '../components/LocateDialog'
 import TitleEvents from '../components/TitleEvents'
 import { useToast } from '../components/Toast'
@@ -33,6 +37,7 @@ import { useModules } from '../ModulesContext'
 import { api, can, isAdmin, isViewer, type Episode, type SearchResult, type SeriesDetail as SeriesDetailData, type TVDetail } from '../api'
 import { formatBytes, qualityText, withNameTag } from '../format'
 import { showStatusLabel } from '../showStatus'
+import { offersCompleteSearch } from '../completeSeries'
 import { rescanMessage } from '../rescanMessage'
 import { CastCard, PeopleLinks, titleLinks } from '../components/TitlePreview'
 import { crewWith } from '../people'
@@ -41,6 +46,7 @@ import { useConfirm } from '../components/ConfirmProvider'
 import { removeOption } from '../diskUsage'
 import CustomSearch from '../components/CustomSearch'
 import ReleaseNotice from '../components/ReleaseNotice'
+import type { Filtered } from '../components/SearchesUsed'
 import type { Unanswered } from '../releaseHint'
 import type { Searched } from '../searched'
 import { useDocumentTitle } from '../documentTitle'
@@ -56,6 +62,8 @@ import { episodeFilesToReplace, replaceQuestion } from '../replaceFile'
 interface SearchTarget {
   season: number
   episode?: number
+  // The list of packs that hold several seasons or the whole series.
+  complete?: boolean
   label: string
 }
 
@@ -96,10 +104,11 @@ function SeriesPage() {
   const [message, setMessage] = useState('')
   const [target, setTarget] = useState<SearchTarget | null>(null)
   const [results, setResults] = useState<SearchResult[] | null>(null)
-  const [answered, setAnswered] = useState<{ sources: number; unanswered: Unanswered[]; warnings?: string[]; searched?: Searched[] }>({ sources: 0, unanswered: [] })
+  const [answered, setAnswered] = useState<{ sources: number; unanswered: Unanswered[]; warnings?: string[]; searched?: Searched[]; filtered?: Filtered[] }>({ sources: 0, unanswered: [] })
   const [searching, setSearching] = useState(false)
   const [grabbing, setGrabbing] = useState<string | null>(null)
   const [searchingNow, setSearchingNow] = useState(false)
+  const [searchingComplete, setSearchingComplete] = useState(false)
   const [subsOpen, setSubsOpen] = useState<number | null>(null)
   // Which seasons are open (unset: only the one that needs attention), and the
   // "Missing episodes only" switch.
@@ -159,9 +168,9 @@ function SeriesPage() {
     setError('')
     setMessage('')
     try {
-      const a = await api.seriesSearch(seriesId, st.season, st.episode, q)
+      const a = await api.seriesSearch(seriesId, st.season, st.episode, q, st.complete)
       if (mine !== searchId.current) return
-      setAnswered({ sources: a.sources, unanswered: a.unanswered, warnings: a.warnings, searched: a.searched })
+      setAnswered({ sources: a.sources, unanswered: a.unanswered, warnings: a.warnings, searched: a.searched, filtered: a.filtered })
       setResults(a.results)
     } catch (e) {
       if (mine === searchId.current) setError(e instanceof Error ? e.message : String(e))
@@ -268,6 +277,21 @@ function SeriesPage() {
     }
   }
 
+  async function searchComplete() {
+    setSearchingComplete(true)
+    setError('')
+    setMessage('')
+    try {
+      const res = await api.searchCompleteSeries(seriesId)
+      setMessage(res.message)
+      if (res.grabbed > 0) setTimeout(load, 500)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setSearchingComplete(false)
+    }
+  }
+
   const [refreshing, setRefreshing] = useState(false)
   const [rescanning, setRescanning] = useState(false)
   const [changingFolder, setChangingFolder] = useState(false)
@@ -320,6 +344,24 @@ function SeriesPage() {
     }
   }
 
+  // Let an episode go of its file without deleting it, so the file can be linked to another episode.
+  async function unlinkFile(e: Episode) {
+    const label = `S${String(e.season).padStart(2, '0')}E${String(e.episode).padStart(2, '0')}`
+    const answer = await confirm({
+      title: t('Unlink the file of {name}?', { name: label }),
+      body: <p>{t('The file stays where it is on your disk. This episode shows as missing again, and the file can be linked to a different episode. If {title} is monitored, Mediarium will look for a new release.', { title: series?.title ?? '' })}</p>,
+      confirmLabel: t('Unlink'),
+    })
+    if (!answer) return
+    try {
+      await api.unlinkEpisodeFile(e.id)
+      toast.success(t('Unlinked. The file is still on your disk.'))
+      load()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    }
+  }
+
   // An episode file far shorter than the episode should be: delete it and look for another release.
   async function redoShortFile(e: Episode) {
     const label = `S${String(e.season).padStart(2, '0')}E${String(e.episode).padStart(2, '0')}`
@@ -367,11 +409,14 @@ function SeriesPage() {
     }
   }
 
-  if (!series) return loadError || error ? <p className="error-text">{loadError || error}</p> : <p>{t('Loading…')}</p>
+  if (!series) return loadError || error ? <LoadFailed message={loadError || error} /> : <p>{t('Loading…')}</p>
 
   const creators = crewWith(tv?.crew, 'Creator')
   const today = localDate(new Date())
-  const isMissing = (e: { status: string; airDate?: string }) => e.status === 'missing' && !!e.airDate && e.airDate <= today
+  // An episode has aired once its exact air time has passed; with no exact time, once its date has come.
+  const nowMs = Date.now()
+  const hasAired = (e: { airDate?: string; airAt?: string }) => (e.airAt && !Number.isNaN(Date.parse(e.airAt)) ? Date.parse(e.airAt) <= nowMs : !!e.airDate && e.airDate <= today)
+  const isMissing = (e: { status: string; airDate?: string; airAt?: string }) => e.status === 'missing' && hasAired(e)
   // The next episode still to air, for the facts at the top.
   const next = series.episodes.filter((e) => e.airDate && e.airDate >= today).sort((a, b) => (a.airDate! < b.airDate! ? -1 : 1))[0]
   // With an exact air time the day and hour are the viewer's own; without one, the date as TMDB has it.
@@ -412,6 +457,8 @@ function SeriesPage() {
           overview: tv?.overview || series.overview,
           certification: tv?.contentRating,
           links: titleLinks('tv', series.tmdbId, tv?.imdbId, tv?.homepage),
+          tmdbId: series.tmdbId,
+          imdbId: tv?.imdbId,
           facts: [
             ...(creators.length ? [{ label: creators.length > 1 ? t('Creators') : t('Creator'), value: <PeopleLinks people={creators} /> }] : []),
             ...(series.showStatus ? [{ label: t('Status'), value: showStatusLabel(series.showStatus) }] : []),
@@ -419,6 +466,7 @@ function SeriesPage() {
             ...(diskBytes > 0 ? [{ label: t('Size on disk'), value: formatBytes(diskBytes) }] : []),
             ...(nextText ? [{ label: t('Next episode'), value: nextText }] : []),
             ...(tv?.networks?.length ? [{ label: t('Network'), value: tv.networks.join(', ') }] : []),
+            ...(tv?.studios?.length ? [{ label: tv.studios.length > 1 ? t('Studios') : t('Studio'), value: tv.studios.slice(0, 3).join(', ') }] : []),
           ],
         }}
         status={
@@ -428,12 +476,25 @@ function SeriesPage() {
         }
         actions={
           <>
+            {series.downloadedCount > 0 && <WatchLinks tmdbId={series.tmdbId} kind="tv" />}
             {canManage && (
-              <button className="primary btn-with-icon" onClick={() => searchNow()} disabled={searchingNow}>
+              <button className={series.downloadedCount > 0 ? 'btn-with-icon' : 'primary btn-with-icon'} onClick={() => searchNow()} disabled={searchingNow}>
                 <Icon name="search" size={16} /> {searchingNow ? t('Searching…') : t('Find missing episodes')}
               </button>
             )}
             {canManage && <InfoTip text={t('Searches your indexers right now for the episodes that are still missing, even if the show is not monitored. To search one season or one episode, use the buttons further down.')} />}
+            {canManage && offersCompleteSearch(series.showStatus, seasons.filter(([s]) => s > 0).length) && (
+              <button className="btn-with-icon" onClick={searchComplete} disabled={searchingComplete || searchingNow}>
+                <Icon name="search" size={16} /> {searchingComplete ? t('Searching…') : t('Search for the complete series')}
+              </button>
+            )}
+            {canManage && offersCompleteSearch(series.showStatus, seasons.filter(([s]) => s > 0).length) && <InfoTip text={t('Looks for a season pack of every monitored season that has missing episodes. When a season has no pack of its own, it looks for one pack of the whole series (such as Complete Series or S01-S09) that covers them all and fits your quality profile.')} />}
+            {canReleases && seasons.filter(([s]) => s > 0).length > 1 && (
+              <button className="btn-with-icon" onClick={() => runSearch({ season: seasons.find(([s]) => s > 0)?.[0] ?? 1, complete: true, label: t('Complete series (packs)') })}>
+                <Icon name="list" size={16} /> {t('Choose a release for the whole series')}
+              </button>
+            )}
+            {canReleases && seasons.filter(([s]) => s > 0).length > 1 && <InfoTip text={t('Lists the packs that hold several seasons or the whole show (Complete Series, S01-S09), so you can pick one yourself.')} />}
             {!viewer && (
               <button className="btn-with-icon" onClick={refresh} disabled={refreshing}>
                 <Icon name="refresh" size={16} /> {refreshing ? t('Refreshing…') : t('Refresh episodes')}
@@ -445,7 +506,6 @@ function SeriesPage() {
                 <Icon name="folder" size={16} /> {rescanning ? t('Checking…') : t('Rescan files')}
               </button>
             )}
-            {series.downloadedCount > 0 && <WatchLinks tmdbId={series.tmdbId} kind="tv" />}
             {admin && (
               <button className="btn-with-icon danger-ghost" onClick={remove}>
                 <Icon name="trash" size={16} /> {t('Remove')}
@@ -461,6 +521,9 @@ function SeriesPage() {
           </ProfilePicker>
           {canManage && <MonitorModePicker id={seriesId} onDone={load} />}
           {canManage && <SeriesTypePicker id={seriesId} value={series.seriesType ?? 'standard'} onChange={(type) => setSeries((cur) => (cur ? { ...cur, seriesType: type } : cur))} />}
+          {canManage && series.seriesType !== 'anime' && !series.copyOf && (
+            <EpisodeOrderPicker id={seriesId} value={series.episodeOrder ?? 'tmdb'} hasKey={series.thetvdbKey === true} onChanged={(order) => { setSeries((cur) => (cur ? { ...cur, episodeOrder: order } : cur)); load() }} />
+          )}
         </div>
         {admin && series.folderPath && (
           <FolderLine path={series.folderPath} kind="series">
@@ -469,6 +532,7 @@ function SeriesPage() {
             </button>
           </FolderLine>
         )}
+        {admin && originText(series.origin) && <p className="added-by">{originText(series.origin)}</p>}
         {changingFolder && <LocateDialog kind="series" id={seriesId} start={series.folderPath} onClose={() => setChangingFolder(false)} onDone={load} />}
         {linking && (
           <LocateDialog
@@ -491,7 +555,7 @@ function SeriesPage() {
           <h2>{t('Releases for {target}', { target: target.label })}</h2>
           <CustomSearch key={target.label} busy={searching} onSearch={(q) => runSearch(target, q)} />
           {searching && <p>{t('Looking for releases…')}</p>}
-          {results !== null && <ReleaseNotice sources={answered.sources} unanswered={answered.unanswered} warnings={answered.warnings} searched={answered.searched} results={results.length} />}
+          {results !== null && <ReleaseNotice sources={answered.sources} unanswered={answered.unanswered} warnings={answered.warnings} searched={answered.searched} filtered={answered.filtered} results={results.length} />}
           {!searching && (results === null || results.length === 0) && (
             <button className="btn-sm" onClick={() => setTarget(null)}>
               {t('Close')}
@@ -576,7 +640,7 @@ function SeriesPage() {
                 <span className="hint">{t("Specials aren't looked for until you tick them. Each one is searched on its own, by S00E number and by its title.")}</span>
               ) : (
                 <>
-                  {canReleases && <button onClick={() => runSearch({ season, label: t('Season {n} (packs)', { n: season }) })}>{t('Search season')}</button>}
+                  {canReleases && <button onClick={() => runSearch({ season, label: t('Season {n} (packs)', { n: season }) })}>{t('Choose a release')}</button>}
                   {canReleases && <InfoTip text={t('Lists the releases found for this whole season, season packs included, so you can pick one yourself.')} />}
                   {canManage && allEps.some(isMissing) && (
                     <button onClick={() => searchNow({ season })} disabled={searchingNow}>
@@ -620,7 +684,7 @@ function SeriesPage() {
               </thead>
               <tbody>
                 {eps.map((e) => {
-                  const unaired = !e.airDate || e.airDate > today
+                  const unaired = !hasAired(e)
                   return (
                     <Fragment key={e.id}>
                     <tr>
@@ -638,6 +702,17 @@ function SeriesPage() {
                         {e.title || <span style={{ color: 'var(--text-dim)' }}>{t('TBA')}</span>}
                         {e.status === 'downloaded' && <FileChips info={e.fileInfo} className="compact" />}
                         {e.status === 'downloaded' && <ShortFile compact note={e.shortFile} onRedo={admin ? () => void redoShortFile(e) : undefined} />}
+                        {e.status === 'downloaded' && e.filePath && canManage && (
+                          <ReleaseGroupEdit
+                            compact
+                            group={e.releaseGroup ?? ''}
+                            save={async (g) => {
+                              const r = await api.setEpisodeReleaseGroup(e.id, g)
+                              toast.success(r.renamed ? t('Saved. The file was renamed.') : t('Saved.'))
+                              load()
+                            }}
+                          />
+                        )}
                       </td>
                       <td style={{ color: 'var(--text-dim)' }}>{e.airDate || '—'}</td>
                       <td>
@@ -655,11 +730,14 @@ function SeriesPage() {
                             disabled={unaired && e.status === 'missing'}
                             onClick={() => runSearch({ season, episode: e.episode, label: season === 0 ? t('Special: {title}', { title: e.title || `S00E${String(e.episode).padStart(2, '0')}` }) : `S${String(season).padStart(2, '0')}E${String(e.episode).padStart(2, '0')}` })}
                           >
-                            {t('Search')}
+                            {t('Choose a release')}
                           </button>
                         )}{' '}
                         {admin && e.status === 'downloaded' && e.filePath && (
                           <>
+                            <button className="btn-sm" onClick={() => void unlinkFile(e)} title={t('Detach this episode from its file and keep the file on your disk')}>
+                              {t('Unlink file')}
+                            </button>{' '}
                             <button className="danger-ghost" onClick={() => void deleteFiles({ episode: e })} title={t('Delete this episode’s file and keep the show')}>
                               {t('Delete file')}
                             </button>{' '}

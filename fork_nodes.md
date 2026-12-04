@@ -104,6 +104,13 @@ this upgrade; they are preserved as fork changes, not attributed to upstream.
 
 ## Upgrade procedure
 
+### 2026-12-04: upstream v4.1.3
+
+Merged stable release `v4.1.3` into `main`. The Windows service and user modes
+retain their cancellation context while using upstream's startup diagnostics,
+configuration-file loading and event-stream shutdown. Dependency versions
+follow upstream, with `golang.org/x/sys` declared directly for Windows support.
+
 ### 2026-11-07: upstream v3.9.4
 
 Merged stable release `v3.9.4` into `main`. Resolved CHANGELOG by retaining

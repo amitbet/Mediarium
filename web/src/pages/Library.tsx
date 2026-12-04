@@ -1,10 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { Link, useLocation, useNavigate } from 'react-router-dom'
+import { paneDefaultTab } from '../twoPane'
+import { useOpenFromList } from '../useTwoPane'
 import { api, can, isAdmin, type Book, type BookFormat, type BulkResult, type BulkTitle, type CollectionListItem, type MediaSummary, type Movie, type MusicArtist, type QualityProfile, type QueueItem, type Series, type SourcePref } from '../api'
 import { useAuth } from '../AuthContext'
 import { defaultProfileFor } from '../profileDefaults'
 import { useModules, type MediaKind } from '../ModulesContext'
 import { activeLibraryTab, libraryTabs } from '../libraryTabs'
+import OtherLibrary from '../components/OtherLibrary'
 import MusicLibrary from './MusicLibrary'
 import BookLibrary from './BookLibrary'
 import ActionMenu from '../components/ActionMenu'
@@ -49,6 +52,7 @@ const SORTS: Sort[] = ['added', 'title', 'released', 'size', 'status', 'profile'
 interface Item {
   key: string
   kind: Kind
+  anime?: boolean // a show of the anime type (its own tab with the anime library on)
   id: number
   tmdbId: number
   title: string
@@ -66,6 +70,7 @@ interface Item {
   live?: QueueItem
   genres: string[]
   tags: string[]
+  rootPath?: string // the library folder chosen for it (left out = the main one)
   gettingDetails: boolean // an import is still filling in this title's details
   copies: number // second copies kept in another quality
   released: string // "2024-03-01", or the year alone when that is all there is
@@ -103,7 +108,7 @@ function fromMovie(m: Movie, queue: QueueItem[]): Item {
   return {
     key: `movie-${m.id}`, kind: 'movie', id: m.id, tmdbId: m.tmdbId, title: m.title, year: m.year, posterUrl: m.posterUrl,
     monitored: m.monitored !== false, profileId: m.profileId ?? 0, status: m.status, quality: m.quality, have: m.status === 'downloaded' ? 1 : 0, total: 1, filePath: m.filePath,
-    state: detailsState(m) ?? movieState(m, queue), live: progressFor(queue, (q) => q.movieId === m.id && !q.seriesId), genres: m.genres ?? [], tags: m.tags ?? [],
+    state: detailsState(m) ?? movieState(m, queue), live: progressFor(queue, (q) => q.movieId === m.id && !q.seriesId), genres: m.genres ?? [], tags: m.tags ?? [], rootPath: m.rootPath,
     gettingDetails: !!m.detailsState,
     copies: m.copies ?? 0,
     released: m.releaseDate || (m.year ? String(m.year) : ''),
@@ -117,9 +122,9 @@ function fromMovie(m: Movie, queue: QueueItem[]): Item {
 function fromSeries(s: Series, queue: QueueItem[]): Item {
   const status: Item['status'] = s.episodeCount > 0 && s.downloadedCount === s.episodeCount ? 'downloaded' : s.downloadedCount > 0 ? 'partial' : 'missing'
   return {
-    key: `tv-${s.id}`, kind: 'tv', id: s.id, tmdbId: s.tmdbId, title: s.title, tag: s.nameTag, year: s.year, posterUrl: s.posterUrl,
+    key: `tv-${s.id}`, kind: 'tv', anime: s.seriesType === 'anime', id: s.id, tmdbId: s.tmdbId, title: s.title, tag: s.nameTag, year: s.year, posterUrl: s.posterUrl,
     monitored: s.monitored, profileId: s.profileId ?? 0, status, have: s.downloadedCount, total: s.episodeCount,
-    state: detailsState(s) ?? seriesState(s, queue), live: progressFor(queue, (q) => q.seriesId === s.id), genres: s.genres ?? [], tags: s.tags ?? [],
+    state: detailsState(s) ?? seriesState(s, queue), live: progressFor(queue, (q) => q.seriesId === s.id), genres: s.genres ?? [], tags: s.tags ?? [], rootPath: s.rootPath,
     gettingDetails: !!s.detailsState,
     copies: s.copies ?? 0,
     released: s.firstAirDate || (s.year ? String(s.year) : ''),
@@ -154,16 +159,20 @@ const FILTERS: Record<Kind, { id: string; label: string; test: (i: Item) => bool
 // most a click away on every item (search for a release, monitor, open,
 // remove) and a select mode for doing them to many at once.
 // A Library tab: a kind of media, or one of the two book formats.
-type Tab = MediaKind | BookFormat
+type Tab = MediaKind | 'anime' | BookFormat | 'other'
 // Each tab wears its kind's colour, as everywhere else.
-const TAB_COLOR: Record<Tab, string> = { movie: 'var(--c-movie)', tv: 'var(--c-tv)', music: 'var(--c-music)', ebook: 'var(--c-book)', audiobook: 'var(--c-audiobook)' }
+const TAB_COLOR: Record<Tab, string> = { movie: 'var(--c-movie)', tv: 'var(--c-tv)', anime: 'var(--c-anime)', music: 'var(--c-music)', ebook: 'var(--c-book)', audiobook: 'var(--c-audiobook)', other: 'var(--c-other)' }
 
-const TAB_LABEL: Record<Tab, string> = { movie: t('Movies'), tv: t('TV'), music: t('Music'), ebook: t('Ebooks'), audiobook: t('Audiobooks') }
+const TAB_LABEL: Record<Tab, string> = { movie: t('Movies'), tv: t('TV'), anime: t('Anime'), music: t('Music'), ebook: t('Ebooks'), audiobook: t('Audiobooks'), other: t('Other') }
 
-export default function Library() {
+// `pane` is true while the Library is the left side of the tablet layout (see TwoPane): the posters
+// come as a narrow column and the page keeps its tab from the title that is open beside it.
+export default function Library({ pane = false }: { pane?: boolean }) {
   const [filtersOpen, setFiltersOpen] = useState(false)
   const confirm = useConfirm()
   const navigate = useNavigate()
+  const openFromList = useOpenFromList()
+  const loc = useLocation()
   const toast = useToast()
   // Removing titles, changing their quality profile and importing a library
   // are for administrators.
@@ -172,7 +181,7 @@ export default function Library() {
   // Searching and monitoring need the "manage" permission; a viewer only looks.
   const canManage = can(me, 'manage')
   // The tab and the filters live in the address, so Back from a title brings the list back as it was.
-  const [ui, patchUi] = useUrlState({ kind: 'movie', st: 'all', q: '', genre: '', tag: '', decade: '', collection: '', profile: '', ...NO_FILE_FILTERS })
+  const [ui, patchUi] = useUrlState({ kind: pane ? paneDefaultTab(loc.pathname) : 'movie', st: 'all', q: '', genre: '', tag: '', decade: '', collection: '', profile: '', folder: '', ...NO_FILE_FILTERS })
   const { on } = useModules()
   const musicOn = on('music')
   const booksOn = on('ebooks') || on('audiobooks')
@@ -182,9 +191,12 @@ export default function Library() {
   // The Library opens on the first tab (Movies) unless the address asks for another;
   // a kind that is switched off cannot be shown, so the first that is on opens instead.
   const active: Tab = activeLibraryTab(kinds, ui.kind)
-  const kind: Kind = active === 'tv' ? 'tv' : 'movie'
+  // The anime tab is the TV view, for the anime shows (the TV tab then shows the others).
+  const animeOn = on('anime') && on('tv')
+  const onAnime = active === 'anime'
+  const kind: Kind = active === 'tv' || onAnime ? 'tv' : 'movie'
   const onMovies = active === 'movie'
-  const onTV = active === 'tv'
+  const onTV = active === 'tv' || onAnime
   const [bookList, setBookList] = useState<Book[] | null>(null)
   const [queueNow, setQueueNow] = useState<QueueItem[]>([])
   const [artists, setArtists] = useState<MusicArtist[] | null>(null)
@@ -192,7 +204,7 @@ export default function Library() {
   const [movies, setMovies] = useState<Item[] | null>(null)
   const [shows, setShows] = useState<Item[] | null>(null)
   // How many movies and shows there are, for the tab whose list is not loaded.
-  const [titleCounts, setTitleCounts] = useState<{ movies: number; shows: number } | null>(null)
+  const [titleCounts, setTitleCounts] = useState<{ movies: number; shows: number; anime?: number } | null>(null)
   const [profiles, setProfiles] = useState<QualityProfile[]>([])
   const [defaultProfile, setDefaultProfile] = useState(0)
   const [defaultTvProfile, setDefaultTvProfile] = useState(0)
@@ -232,6 +244,8 @@ export default function Library() {
   const decade = ui.decade
   const setDecade = (v: string) => patchUi({ decade: v })
   const profileFilter = ui.profile
+  const folderFilter = ui.folder
+  const setFolderFilter = (v: string) => patchUi({ folder: v })
   const setProfileFilter = (v: string) => patchUi({ profile: v })
   const collection = ui.collection
   // What the files hold: video codec, HDR, resolution, audio and subtitle languages (read from the files' headers).
@@ -275,7 +289,7 @@ export default function Library() {
         seen.current.shows = [q, s]
         setShows(same(s.map((x) => fromSeries(x, q))))
       }).catch(failed)
-    api.libraryCounts().then((c) => setTitleCounts((prev) => (prev && prev.movies === c.movies && prev.shows === c.shows ? prev : c))).catch(() => undefined)
+    api.libraryCounts().then((c) => setTitleCounts((prev) => (prev && prev.movies === c.movies && prev.shows === c.shows && prev.anime === c.anime ? prev : c))).catch(() => undefined)
     // Only the shown tab's list is read each time. The artists and books are also read once (below) for the numbers
     // on their tabs, so a Movies tab does not ask for them every few seconds.
     const tick = libraryTick(active)
@@ -312,8 +326,12 @@ export default function Library() {
     if (admin) api.libraryFolders().then(setLibraryFolders).catch(() => undefined)
   }, [admin])
   const folderChoices = kind === 'movie' ? libraryFolders.movies : libraryFolders.tv
+  // The filter only exists with more than one folder; a folder in the address that nothing can match is ignored.
+  const folderOn = folderChoices.length > 1
 
-  const items = kind === 'movie' ? movies : shows
+  // With the anime library on, anime shows have their own tab and the TV tab the others.
+  const tabShows = useMemo(() => (shows && animeOn ? shows.filter((s) => !!s.anime === onAnime) : shows), [shows, animeOn, onAnime])
+  const items = kind === 'movie' ? movies : tabShows
   const shown = useMemo(() => {
     if (!items) return null
     const test = FILTERS[kind].find((f) => f.id === filter)?.test ?? (() => true)
@@ -327,6 +345,7 @@ export default function Library() {
         (!tag || i.tags.some((t) => t.toLowerCase() === tag.toLowerCase())) &&
         (!decade || (i.year >= Number(decade) && i.year < Number(decade) + 10)) &&
         matchesProfile(i, profileFilter, defaultProfile, defaultTvProfile) &&
+        (!folderOn || !folderFilter || (i.rootPath || folderChoices[0] || '') === folderFilter) &&
         (!inCollection || inCollection.has(i.id)) &&
         matchesFileFilters(i.media, fileFilters),
     )
@@ -337,13 +356,13 @@ export default function Library() {
     else if (sort === 'profile') list.sort((a, b) => compareByProfile(a, b, profiles, defaultProfile, defaultTvProfile, (x, y) => compareTitles(x.title, y.title)))
     if (reverse) list.reverse()
     return list
-  }, [items, kind, filter, text, sort, reverse, genre, tag, decade, profileFilter, profiles, defaultProfile, defaultTvProfile, collection, collections, fileFilters])
+  }, [items, kind, filter, text, sort, reverse, genre, tag, decade, profileFilter, folderFilter, folderOn, folderChoices, profiles, defaultProfile, defaultTvProfile, collection, collections, fileFilters])
   // Everything that narrows the list (sorting does not), and the way back.
-  const filtersActive =text.trim() !== '' || filter !== 'all' || genre !== '' || tag !== '' || decade !== '' || profileFilter !== '' || (kind === 'movie' && collection !== '') || fileFiltersActive(fileFilters)
+  const filtersActive =text.trim() !== '' || filter !== 'all' || genre !== '' || tag !== '' || decade !== '' || profileFilter !== '' || (folderOn && folderFilter !== '') || (kind === 'movie' && collection !== '') || fileFiltersActive(fileFilters)
   // What the files of this tab take on disk, for the line at the end of the chips.
   const totalText = useMemo(() => libraryTotalText(sumBytes(items ?? []), sumBytes(shown ?? []), filtersActive, kind), [items, shown, filtersActive, kind])
   function clearFilters() {
-    patchUi({ q: '', st: 'all', genre: '', tag: '', decade: '', collection: '', profile: '', ...NO_FILE_FILTERS })
+    patchUi({ q: '', st: 'all', genre: '', tag: '', decade: '', collection: '', profile: '', folder: '', ...NO_FILE_FILTERS })
   }
   const fileOptions = useMemo(() => fileFilterOptions(items ?? []), [items])
   const langOption = (code: string) => ({ value: code, label: `${langName(code)} (${code.toUpperCase()})` })
@@ -367,10 +386,19 @@ export default function Library() {
   const genreOptions = useMemo(() => [...new Set((items ?? []).flatMap((i) => i.genres))].sort(), [items])
   const tagOptions = useMemo(() => [...new Set((items ?? []).flatMap((i) => i.tags))].sort((a, b) => a.localeCompare(b)), [items])
   const profileOptions = useMemo(() => profileFilterOptions(items ?? [], sortProfiles(profiles), defaultProfile, defaultTvProfile), [items, profiles, defaultProfile, defaultTvProfile])
+  // How many titles are in each library folder (the main one holds every title with no folder of its own).
+  const folderCounts = useMemo(() => {
+    const out = new Map<string, number>()
+    for (const i of items ?? []) {
+      const f = i.rootPath || folderChoices[0] || ''
+      out.set(f, (out.get(f) ?? 0) + 1)
+    }
+    return out
+  }, [items, folderChoices])
   const decadeOptions = useMemo(() => [...new Set((items ?? []).filter((i) => i.year).map((i) => Math.floor(i.year / 10) * 10))].sort((a, b) => b - a), [items])
 
   function chooseKind(k: Tab) {
-    patchUi({ kind: k, st: 'all' })
+    patchUi({ kind: k, st: 'all', folder: '' })
     setSelected(new Set())
   }
   function chooseView(v: View) {
@@ -378,7 +406,7 @@ export default function Library() {
     remember(STORAGE.view, v)
   }
 
-  const openPath = (i: Item) => (i.kind === 'movie' ? `/title/${i.tmdbId}` : `/series/${i.id}`)
+  const openPath = (i: Item) => openFromList(i.kind === 'movie' ? `/title/${i.tmdbId}` : `/series/${i.id}`)
 
   async function run(fn: () => Promise<unknown>, done: string) {
     setBusy(true)
@@ -649,22 +677,25 @@ export default function Library() {
   const bookCount = (f: BookFormat) => bookList?.filter((b) => b[f].wanted || b[f].status === 'downloaded').length
   const counts: Record<Tab, number | undefined> = {
     movie: active === 'movie' && movies ? movies.length : titleCounts?.movies,
-    tv: active === 'tv' && shows ? shows.length : titleCounts?.shows,
+    tv: onTV && shows ? (animeOn ? shows.filter((s) => !s.anime).length : shows.length) : titleCounts?.shows,
+    anime: onTV && shows ? shows.filter((s) => s.anime).length : titleCounts?.anime,
     music: artists?.length,
     ebook: bookCount('ebook'),
     audiobook: bookCount('audiobook'),
+    other: undefined,
   }
   const kindSwitch = (
     <div className="seg kind-tabs">
       {kinds.map((k) => (
         <button key={k} aria-pressed={active === k} className={active === k ? 'active' : ''} style={{ ['--kc' as string]: TAB_COLOR[k] }} onClick={() => chooseKind(k)}>
-          <KindGlyph kind={k === 'ebook' ? 'book' : k} size={17} />
+          <KindGlyph kind={k === 'ebook' ? 'book' : k === 'anime' ? 'tv' : k} size={17} />
           {TAB_LABEL[k]} {counts[k] !== undefined ? <small className="mono">{counts[k]}</small> : null}
         </button>
       ))}
     </div>
   )
 
+  if (active === 'other') return <OtherLibrary switcher={kindSwitch} admin={admin} />
   if (active === 'music') return <MusicLibrary artists={artists} error={error} switcher={kindSwitch} admin={admin} reload={load} />
   if (active === 'ebook' || active === 'audiobook') return <BookLibrary format={active} books={bookList} queue={queueNow} error={error} switcher={kindSwitch} reload={load} admin={admin} />
 
@@ -672,7 +703,7 @@ export default function Library() {
     <div>
       <div className={`toolbar lib-toolbar collapsible${filtersOpen ? ' filters-open' : ''}`}>
         {kindSwitch}
-        <input type="search" placeholder={kind === 'movie' ? t('Find in your movies…') : t('Find in your shows…')} value={text} onChange={(e) => setText(e.target.value)} aria-label={t('Find in your library')} />
+        <input type="search" placeholder={kind === 'movie' ? t('Find in your movies…') : onAnime ? t('Find in your anime…') : t('Find in your shows…')} value={text} onChange={(e) => setText(e.target.value)} aria-label={t('Find in your library')} />
         <FilterToggle open={filtersOpen} onToggle={() => setFiltersOpen((o) => !o)} active={filtersActive} />
         <div className="fold">
         {tagOptions.length > 0 && (
@@ -687,6 +718,9 @@ export default function Library() {
         <Dropdown icon="calendar" label={t('Year')} value={decade} onChange={setDecade} options={[{ value: '', label: t('Any year') }, ...decadeOptions.map((d) => ({ value: String(d), label: t('{decade}s', { decade: String(d) }) }))]} />
         {profileOptions.length > 0 && (
           <Dropdown icon="sliders" label={t('Quality profile')} value={profileFilter} onChange={setProfileFilter} options={[{ value: '', label: t('All profiles') }, ...profileOptions.map((p) => ({ value: String(p.id), label: `${p.name} (${p.count})` }))]} />
+        )}
+        {folderOn && (
+          <Dropdown icon="folder" label={t('In folder')} value={folderFilter} onChange={setFolderFilter} options={[{ value: '', label: t('All folders') }, ...folderChoices.map((f) => ({ value: f, label: `${f} (${folderCounts.get(f) ?? 0})` }))]} />
         )}
         {fileOptions.videoCodecs.length > 0 && (
           <>
@@ -905,7 +939,7 @@ export default function Library() {
           <Icon name={kind === 'movie' ? 'film' : 'tv'} size={44} />
           {total === 0 ? (
             <>
-              <p>{kind === 'movie' ? t('Your movie library is empty.') : t('Your TV library is empty.')}</p>
+              <p>{kind === 'movie' ? t('Your movie library is empty.') : onAnime ? t("No anime yet. An anime show you add lands here, and so does a show whose episode numbering you set to Anime.") : t('Your TV library is empty.')}</p>
               <div className="row-actions">
                 <button className="primary btn-with-icon" onClick={() => navigate('/search')}>
                   <Icon name="search" size={16} /> {kind === 'movie' ? t('Search to add a movie') : t('Search to add a show')}
@@ -928,7 +962,7 @@ export default function Library() {
         </div>
         {total === 0 && <StarterPicks key={`picks-${kind}`} kind={kind} onAdded={load} />}
         </>
-      ) : view === 'grid' ? (
+      ) : view === 'grid' || pane ? (
         <WindowedGrid
           key={`grid-${active}`}
           style={{ '--poster-min': `${posterSize}px` } as CSSProperties}

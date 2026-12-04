@@ -6,7 +6,7 @@ import { Link, NavLink, Outlet, useLocation, useNavigate, useNavigationType } fr
 import { scrollToTop } from '../scrollTop'
 import { api, isAdmin, type AppLink, type WatchLink } from '../api'
 import { useAuth } from '../AuthContext'
-import { demoEnabled } from '../demo'
+import { demoEnabled } from '../demoFlag'
 import { titleFor, useSpecificTitle } from '../documentTitle'
 import { sectionFor, type SectionKey } from '../sections'
 import { inPage, pageParts, pageTitle, settingsGroupsFor } from '../settingsNav'
@@ -16,7 +16,9 @@ import { useModules } from '../ModulesContext'
 import { libraryEntries, type LibraryTab } from '../libraryTabs'
 import { afterClick, afterKey, type NavGroup, type OpenGroup } from '../navGroups'
 import BackToTop from './BackToTop'
+import BottomNav from './BottomNav'
 import BrandMark from './BrandMark'
+import CommandPalette from './CommandPalette'
 import PageLoading from './PageLoading'
 import FeedbackNudge from './FeedbackNudge'
 import ImportBanner from './ImportBanner'
@@ -29,9 +31,11 @@ import SearchBox from './SearchBox'
 import ThemeToggle from './ThemeToggle'
 import UsageStatsPrompt from './UsageStats'
 import WhatsNew from './WhatsNew'
+import UpdateNotice from './UpdateNotice'
 import { t, tc } from '../i18n'
 import { useGuideShortcut } from '../guide/shortcut.ts'
 import AmbientBackdrop from './AmbientBackdrop'
+import { watch as watchSheetBack } from '../sheetBack'
 
 const NAV: { to: string; label: string; icon: IconName; sec: SectionKey; end?: boolean }[] = [
   { to: '/', label: t('Dashboard'), icon: 'grid', sec: 'dashboard', end: true },
@@ -39,17 +43,19 @@ const NAV: { to: string; label: string; icon: IconName; sec: SectionKey; end?: b
   { to: '/library', label: t('Library'), icon: 'film', sec: 'library' },
   { to: '/calendar', label: t('Upcoming'), icon: 'calendar', sec: 'calendar' },
   { to: '/queue', label: t('Activity'), icon: 'activity', sec: 'activity' },
-  { to: '/settings/media', label: t('Settings'), icon: 'sliders', sec: 'settings' },
+  { to: '/settings', label: t('Settings'), icon: 'sliders', sec: 'settings' },
 ]
 
 // The lines under "Library" in the left menu: what each one is called, the glyph
 // it wears and its colour (the same as the Library's tabs).
-const LIBRARY_LINE: Record<LibraryTab, { label: string; glyph: 'movie' | 'tv' | 'music' | 'book' | 'audiobook'; color: string }> = {
+const LIBRARY_LINE: Record<LibraryTab, { label: string; glyph: 'movie' | 'tv' | 'music' | 'book' | 'audiobook' | 'other'; color: string }> = {
   movie: { label: t('Movies'), glyph: 'movie', color: 'var(--c-movie)' },
   tv: { label: t('TV shows'), glyph: 'tv', color: 'var(--c-tv)' },
+  anime: { label: t('Anime'), glyph: 'tv', color: 'var(--c-anime)' },
   music: { label: t('Music'), glyph: 'music', color: 'var(--c-music)' },
   ebook: { label: t('Ebooks'), glyph: 'book', color: 'var(--c-book)' },
   audiobook: { label: t('Audiobooks'), glyph: 'audiobook', color: 'var(--c-audiobook)' },
+  other: { label: t('Other'), glyph: 'other', color: 'var(--c-other)' },
 }
 
 // Where Back goes from a detail page that was opened directly; undefined
@@ -73,6 +79,29 @@ export default function AppShell() {
     <MusicPlayerProvider>
       <Shell />
     </MusicPlayerProvider>
+  )
+}
+
+// The page you are on, named beside a closed group in the side menu. It is shown only when the whole
+// name fits in the room the row has left; a cut-off name ("Ordn...") says nothing, and the page name
+// is in the top bar anyway. The room differs per language, so it is measured, not counted.
+function NavHere({ text }: { text: string }) {
+  const ref = useRef<HTMLSpanElement>(null)
+  const [fits, setFits] = useState(true)
+  useEffect(() => {
+    const el = ref.current
+    if (!el) return
+    const measure = () => setFits(el.scrollWidth <= el.clientWidth + 1)
+    measure()
+    if (typeof ResizeObserver === 'undefined') return
+    const watch = new ResizeObserver(measure)
+    watch.observe(el)
+    return () => watch.disconnect()
+  }, [text])
+  return (
+    <span ref={ref} className="nav-here" title={text} aria-hidden={!fits || undefined} style={fits ? undefined : { visibility: 'hidden' }}>
+      {text}
+    </span>
   )
 }
 
@@ -143,7 +172,7 @@ function Shell() {
   const admin = isAdmin(user)
   // Members only have their own profile and About under Settings.
   const settingsGroups = settingsGroupsFor(admin, user?.role === 'viewer')
-  const nav = NAV.map((n) => (n.sec === 'settings' ? { ...n, to: settingsGroups[0].pages[0].to } : n))
+  const nav = NAV
   const { on: moduleOn } = useModules()
   const ebooksOn = moduleOn('ebooks')
   const audiobooksOn = moduleOn('audiobooks')
@@ -153,7 +182,7 @@ function Shell() {
   const inUpcoming = location.pathname.startsWith('/wanted') || location.pathname.startsWith('/calendar')
   // Errors from the last day that nobody has marked as read (administrators only).
   const unreadErrors = useUnreadErrors(admin)
-  const errorDot = <span className="nav-dot" role="img" aria-label={t('New errors')} title={t('New errors. See Settings, System, Logs and errors.')} />
+  const errorDot = <span className="nav-dot" role="img" aria-label={t('New errors')} title={t('New errors. See Settings > System > Logs and errors.')} />
 
   // Close the mobile drawer whenever the page changes (a Library line only changes the address's query).
   useEffect(() => {
@@ -241,6 +270,7 @@ function Shell() {
     </span>
   )
   useGuideShortcut()
+  useEffect(watchSheetBack, []) // on a phone, Back closes an open pop-up
   const specificTitle = useSpecificTitle()
   useEffect(() => {
     document.title = titleFor(specificTitle || heading)
@@ -262,7 +292,9 @@ function Shell() {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setMenuOpen(false)
-        menuButton.current?.focus({ preventScroll: true })
+        // On a phone the header's menu button is hidden; More in the bottom bar is the one that opened it.
+        const toggle = menuButton.current?.getClientRects().length ? menuButton.current : document.querySelector<HTMLElement>('.bottom-nav button[aria-controls="main-menu"]')
+        toggle?.focus({ preventScroll: true })
         return
       }
       if (e.key !== 'Tab') return
@@ -403,7 +435,7 @@ function Shell() {
             </span>
             <span className="nav-label">{n.label}</span>
             {n.to === '/queue' && active > 0 && <span className="nav-count">{active}</span>}
-            {group && !isOpen && here[group] && <span className="nav-here">{here[group]}</span>}
+            {group && !isOpen && here[group] && <NavHere text={here[group]} />}
             {group && (
               <span className="nav-chev" style={{ transform: isOpen ? 'rotate(90deg)' : 'none' }}>
                 <Icon name="open" size={12} />
@@ -440,7 +472,7 @@ function Shell() {
             const current = g.pages.some((p) => inPage(location.pathname, p.to))
             if (g.pages.length === 1) {
               return (
-                <NavLink key={g.key} to={g.pages[0].to} style={{ ['--sc' as string]: g.color }} className={() => (current ? 'active' : '')}>
+                <NavLink key={g.key} to={g.pages[0].to} title={g.pages[0].blurb} style={{ ['--sc' as string]: g.color }} className={() => (current ? 'active' : '')}>
                   <span className="nav-ico">
                     <Icon name={g.icon} size={15} />
                   </span>
@@ -462,6 +494,7 @@ function Shell() {
               <div key={g.key} className={`sn-group${open ? ' open' : ''}`} style={{ ['--sc' as string]: g.color }}>
                 <NavLink
                   to={g.pages[0].to}
+                  title={g.blurb}
                   role="button"
                   aria-expanded={open}
                   aria-controls={`sn-pages-${g.key}`}
@@ -490,7 +523,7 @@ function Shell() {
                 {open && (
                   <div className="sn-pages" id={`sn-pages-${g.key}`}>
                     {g.pages.map((p) => (
-                      <NavLink key={p.to} to={p.to} title={p.label} style={{ ['--sc' as string]: g.color }} className={() => (inPage(location.pathname, p.to) ? 'sn-page active' : 'sn-page')}>
+                      <NavLink key={p.to} to={p.to} title={p.blurb} aria-label={p.label} style={{ ['--sc' as string]: g.color }} className={() => (inPage(location.pathname, p.to) ? 'sn-page active' : 'sn-page')}>
                         <span className="sn-ico">
                           <Icon name={p.icon} size={13} />
                         </span>
@@ -574,7 +607,10 @@ function Shell() {
         {!demoEnabled() && <WhatsNew version={version} onDone={onNotesDone} />}
         {!demoEnabled() && admin && notesDone && <UsageStatsPrompt />}
         <FeedbackNudge />
+        <UpdateNotice />
         <ReportHost />
+        <CommandPalette />
+        <BottomNav active={active} menuOpen={menuOpen} onMenu={() => setMenuOpen((o) => !o)} />
       </div>
     </div>
   )
