@@ -122,6 +122,10 @@ func (m *CardigannManager) Test(ctx context.Context, inst Instance) (TestResult,
 	// A signed-in session is checked by the search itself (a lost session
 	// signs in again); changed settings always start a new session.
 	cats := []int{2000, 5000}
+	// Use the latest releases directly when the definition only maps other categories.
+	if len(sess.def.mappings()) > 0 && len(sess.def.siteCategories(cats)) == 0 {
+		cats = nil
+	}
 	results, err := sess.search(ctx, "", cats)
 	if err != nil {
 		return TestResult{}, err
@@ -132,7 +136,7 @@ func (m *CardigannManager) Test(ctx context.Context, inst Instance) (TestResult,
 			return TestResult{}, err
 		}
 	}
-	if len(results) == 0 {
+	if len(results) == 0 && len(cats) > 0 {
 		// The newest releases may all sit in categories other than movies and
 		// TV (games, music...): that still proves the site and the definition
 		// work, so look at any category before giving up.
